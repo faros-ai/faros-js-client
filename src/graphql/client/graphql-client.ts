@@ -2,6 +2,7 @@ import {randomUUID} from 'crypto';
 import dateformat from 'date-format';
 import {EnumType, jsonToGraphQLQuery} from 'json-to-graphql-query';
 import {
+  chunk,
   difference,
   flatMap,
   get,
@@ -511,6 +512,107 @@ export class GraphQLClient {
         `${numMarkedForDeletion} marked for deletion`
       );
     }
+  }
+
+  /**
+   * Returns the primary key fields of a record, with foreign keys under their
+   * reference field, or undefined if any of them is missing. A partial key
+   * would match the children of other parents in resetChildren.
+   */
+  primaryKeyOf(
+    model: string,
+    record: Dictionary<any>
+  ): Dictionary<any> | undefined {
+    const schema = this.getSchema();
+    const keyFields = schema.primaryKeys[model];
+    if (!keyFields?.length) {
+      return undefined;
+    }
+    const key: Dictionary<any> = {};
+    for (const keyField of keyFields) {
+      const field = schema.references[model]?.[keyField]?.field ?? keyField;
+      if (isNil(record[field])) {
+        return undefined;
+      }
+      key[field] = record[field];
+    }
+    return key;
+  }
+
+  /**
+   * Deletes the records of a child model whose parent is one of the given
+   * parents and that were refreshed before the reset limit, i.e. not
+   * rewritten by this client. Callers must have written the full child list
+   * of each parent. Uses the same limit as resetData, so it is skipped until
+   * a root record has been written.
+   */
+  async resetChildren(
+    model: string,
+    parentField: string,
+    parentKeys: ReadonlyArray<Dictionary<any>>
+  ): Promise<number> {
+    if (!parentKeys.length) {
+      return 0;
+    }
+    // buffered writes lower the reset limit, so flush before checking it
+    await this.flush();
+    if (!this.updateResetLimit || !this.resetLimitLowered) {
+      this.logger.warn(
+        `No reset limit from written records. Skipping reset of ${model} ` +
+        `children of ${parentKeys.length} ${parentField} parent(s)`
+      );
+      return 0;
+    }
+
+    const minRefreshedAt = new Date(this.resetLimitMillis).toISOString();
+    const deleteSessionId = randomUUID().toString();
+    let numDeleted = 0;
+    for (const parents of chunk(parentKeys, this.resetPageSize)) {
+      const deleteConditions: any = {
+        refreshedAt: {_lt: minRefreshedAt},
+        _or: parents.map((parent) =>
+          this.createWhereClause(model, {[parentField]: parent})
+        ),
+      };
+      const query = {
+        [model]: {
+          __args: {where: {_and: {...deleteConditions}}},
+          id: true,
+        },
+      };
+      const records = paginateQuery(
+        jsonToGraphQLQuery({query}),
+        (query, args) =>
+          this.backend.postQuery(query, args).then((res) => res?.data),
+        this.resetPageSize
+      );
+      let ids: string[] = [];
+      for await (const record of records) {
+        ids.push(record.id);
+        if (ids.length >= this.resetPageSize) {
+          numDeleted += await this.deleteByIdWithConditions(
+            model,
+            ids,
+            deleteConditions,
+            deleteSessionId
+          );
+          ids = [];
+        }
+      }
+      if (ids.length > 0) {
+        numDeleted += await this.deleteByIdWithConditions(
+          model,
+          ids,
+          deleteConditions,
+          deleteSessionId
+        );
+      }
+    }
+    this.logger.info(
+      `Deleted ${numDeleted} stale ${model} records of ${parentKeys.length} ` +
+      `${parentField} parent(s) refreshed before ${minRefreshedAt}`
+    );
+    return numDeleted;
   }
 
   private lowerResetLimit(refreshedAt: string): void {

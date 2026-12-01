@@ -1194,6 +1194,105 @@ describe('graphql-client write batch upsert', () => {
     expect(queries[0]).toContain('vcs_Organization(');
     expect(queries[0]).not.toContain('2200-01-01');
   });
+
+  const writtenUser = {
+    data: {
+      insert_vcs_User: {
+        returning: [
+          {
+            id: '0add74f62dd2509722f89e77805409f364c087df',
+            refreshedAt: '2024-01-10T00:17:08.106684+00:00',
+            source: null,
+            uid: 'jeniii',
+          },
+        ],
+      },
+    },
+  };
+  const repo1 = {name: 'repo1', organization: {uid: 'org1', source: 'GitHub'}};
+  const repo2 = {name: 'repo2', organization: {uid: 'org1', source: 'GitHub'}};
+
+  test('resetChildren deletes stale children of the given parents', async () => {
+    const queries: string[] = [];
+    const client = resetClient(
+      [
+        writtenUser,
+        {data: {vcs_Branch: [{_id: 'b1', id: 'b1'}, {_id: 'b2', id: 'b2'}]}},
+        {data: {del: {affected_rows: 2}}},
+      ],
+      queries
+    );
+    await client.loadSchema();
+    await client.writeRecord('vcs_User', {uid: 'jeniii'}, 'foo');
+    const deleted = await client.resetChildren('vcs_Branch', 'repository', [
+      repo1,
+      repo2,
+    ]);
+    expect(deleted).toEqual(2);
+    expect(queries).toHaveLength(3);
+    for (const query of queries.slice(1)) {
+      expect(query).toContain('refreshedAt: {_lt: "2024-01-10T00:17:08.106Z"}');
+      expect(query).toContain('{repository: {name: {_eq: "repo1"}');
+      expect(query).toContain('{repository: {name: {_eq: "repo2"}');
+      expect(query).not.toContain('origin');
+    }
+    expect(queries[1]).toContain('vcs_Branch(');
+    expect(queries[2]).toContain('delete_vcs_Branch');
+    expect(queries[2]).toContain('id: {_in: ["b1", "b2"]}');
+  });
+
+  test('resetChildren queries parents in batches', async () => {
+    const queries: string[] = [];
+    const client = resetClient(
+      [writtenUser, {data: {vcs_Branch: []}}, {data: {vcs_Branch: []}}],
+      queries
+    );
+    await client.loadSchema();
+    await client.writeRecord('vcs_User', {uid: 'jeniii'}, 'foo');
+    const parents = ['r1', 'r2', 'r3', 'r4'].map((name) => ({...repo1, name}));
+    await client.resetChildren('vcs_Branch', 'repository', parents);
+    expect(queries).toHaveLength(3);
+    expect(queries[1]).toContain('"r3"');
+    expect(queries[1]).not.toContain('"r4"');
+    expect(queries[2]).toContain('"r4"');
+  });
+
+  test('resetChildren skips when no records were written', async () => {
+    const queries: string[] = [];
+    const logger = {info: jest.fn(), debug: jest.fn(), warn: jest.fn()};
+    const client = resetClient([], queries, logger);
+    await client.loadSchema();
+    const deleted = await client.resetChildren('vcs_Branch', 'repository', [
+      repo1,
+    ]);
+    expect(deleted).toEqual(0);
+    expect(queries).toHaveLength(0);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('Skipping reset of vcs_Branch children')
+    );
+  });
+
+  test('primaryKeyOf picks key fields under their reference field', async () => {
+    const client = resetClient([], []);
+    await client.loadSchema();
+    expect(
+      client.primaryKeyOf('vcs_Repository', {...repo1, description: 'd'})
+    ).toEqual(repo1);
+    expect(client.primaryKeyOf('vcs_Repository', {name: 'repo1'})).toBeUndefined();
+  });
+
+  test('resetChildren skips when the reset limit is not updated', async () => {
+    const queries: string[] = [];
+    const client = resetClient(
+      [],
+      queries,
+      {info: jest.fn(), debug: jest.fn(), warn: jest.fn()},
+      false
+    );
+    await client.loadSchema();
+    await client.resetChildren('vcs_Branch', 'repository', [repo1]);
+    expect(queries).toHaveLength(0);
+  });
 });
 
 describe('graphql-client write batch updates', () => {
