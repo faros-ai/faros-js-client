@@ -1276,9 +1276,63 @@ describe('graphql-client write batch upsert', () => {
     const client = resetClient([], []);
     await client.loadSchema();
     expect(
-      client.primaryKeyOf('vcs_Repository', {...repo1, description: 'd'})
+      client.primaryKeyOf('vcs_Repository', {
+        ...repo1,
+        description: 'd',
+        organization: {...repo1.organization, name: 'Org'},
+      })
     ).toEqual(repo1);
     expect(client.primaryKeyOf('vcs_Repository', {name: 'repo1'})).toBeUndefined();
+    expect(
+      client.primaryKeyOf('vcs_Repository', {
+        name: 'repo1',
+        organization: {uid: 'org1'},
+      })
+    ).toBeUndefined();
+  });
+
+  test('resetChildren rejects a field that is not a parent reference', async () => {
+    const queries: string[] = [];
+    const client = resetClient([writtenUser], queries);
+    await client.loadSchema();
+    await client.writeRecord('vcs_User', {uid: 'jeniii'}, 'foo');
+    for (const field of ['repo', 'repositoryId', 'name']) {
+      await expect(
+        client.resetChildren('vcs_Branch', field, [repo1])
+      ).rejects.toThrow('is not a reference of vcs_Branch');
+    }
+    expect(queries).toHaveLength(0);
+  });
+
+  test('resetChildren rejects incomplete parent keys before deleting', async () => {
+    const queries: string[] = [];
+    const client = resetClient([writtenUser], queries);
+    await client.loadSchema();
+    await client.writeRecord('vcs_User', {uid: 'jeniii'}, 'foo');
+    for (const key of [
+      {name: 'repo1'},
+      {name: 'repo1', organization: {uid: 'org1'}},
+      {organization: repo1.organization},
+    ]) {
+      await expect(
+        client.resetChildren('vcs_Branch', 'repository', [repo1, key])
+      ).rejects.toThrow('Incomplete');
+    }
+    expect(queries).toHaveLength(0);
+  });
+
+  test('resetChildren keeps falsy key values in the parent predicate', async () => {
+    const queries: string[] = [];
+    const client = resetClient(
+      [writtenUser, {data: {vcs_Branch: []}}],
+      queries
+    );
+    await client.loadSchema();
+    await client.writeRecord('vcs_User', {uid: 'jeniii'}, 'foo');
+    await client.resetChildren('vcs_Branch', 'repository', [
+      {...repo1, name: ''},
+    ]);
+    expect(queries[1]).toContain('{repository: {name: {_eq: ""}');
   });
 
   test('resetChildren skips when the reset limit is not updated', async () => {

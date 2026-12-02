@@ -515,9 +515,10 @@ export class GraphQLClient {
   }
 
   /**
-   * Returns the primary key fields of a record, with foreign keys under their
-   * reference field, or undefined if any of them is missing. A partial key
-   * would match the children of other parents in resetChildren.
+   * Returns the primary key of a record, with foreign keys under their
+   * reference field and referenced records reduced to their own keys, or
+   * undefined if any key field is missing at any level. A partial key would
+   * match the children of other parents in resetChildren.
    */
   primaryKeyOf(
     model: string,
@@ -525,16 +526,20 @@ export class GraphQLClient {
   ): Dictionary<any> | undefined {
     const schema = this.getSchema();
     const keyFields = schema.primaryKeys[model];
-    if (!keyFields?.length) {
+    if (!keyFields?.length || !isObject(record)) {
       return undefined;
     }
     const key: Dictionary<any> = {};
     for (const keyField of keyFields) {
-      const field = schema.references[model]?.[keyField]?.field ?? keyField;
-      if (isNil(record[field])) {
+      const ref = schema.references[model]?.[keyField];
+      const field = ref?.field ?? keyField;
+      const value = ref
+        ? this.primaryKeyOf(ref.model, record[field])
+        : record[field];
+      if (isNil(value)) {
         return undefined;
       }
-      key[field] = record[field];
+      key[field] = value;
     }
     return key;
   }
@@ -543,7 +548,9 @@ export class GraphQLClient {
    * Deletes the records of a child model whose parent is one of the given
    * parents and that were refreshed before the reset limit, i.e. not
    * rewritten by this client. Callers must have written the full child list
-   * of each parent. Uses the same limit as resetData, so it is skipped until
+   * of each parent as root records with writeRecord: rows written only as
+   * nested references or by update operations keep their refreshedAt and
+   * would be deleted. Uses the same limit as resetData, so it is skipped until
    * a root record has been written.
    */
   async resetChildren(
@@ -554,6 +561,14 @@ export class GraphQLClient {
     if (!parentKeys.length) {
       return 0;
     }
+    const parent = this.getSchema().references[model]?.[parentField];
+    if (parent?.field !== parentField) {
+      throw new VError(`${parentField} is not a reference of ${model}`);
+    }
+    // fail before deleting anything if any parent key is incomplete
+    const parentClauses = parentKeys.map((key) => ({
+      [parentField]: this.keyWhereClause(parent.model, key),
+    }));
     // buffered writes lower the reset limit, so flush before checking it
     await this.flush();
     if (!this.updateResetLimit || !this.resetLimitLowered) {
@@ -567,12 +582,10 @@ export class GraphQLClient {
     const minRefreshedAt = new Date(this.resetLimitMillis).toISOString();
     const deleteSessionId = randomUUID().toString();
     let numDeleted = 0;
-    for (const parents of chunk(parentKeys, this.resetPageSize)) {
+    for (const parents of chunk(parentClauses, this.resetPageSize)) {
       const deleteConditions: any = {
         refreshedAt: {_lt: minRefreshedAt},
-        _or: parents.map((parent) =>
-          this.createWhereClause(model, {[parentField]: parent})
-        ),
+        _or: parents,
       };
       const query = {
         [model]: {
@@ -613,6 +626,36 @@ export class GraphQLClient {
       `${parentField} parent(s) refreshed before ${minRefreshedAt}`
     );
     return numDeleted;
+  }
+
+  // Unlike createWhereClause, which drops missing and falsy values, requires
+  // every key field so the predicate never matches another record
+  private keyWhereClause(
+    model: string,
+    key: Dictionary<any>
+  ): Dictionary<any> {
+    const schema = this.getSchema();
+    const keyFields = schema.primaryKeys[model];
+    if (!keyFields?.length) {
+      throw new VError(`No primary key for ${model}`);
+    }
+    const where: Dictionary<any> = {};
+    for (const keyField of keyFields) {
+      const ref = schema.references[model]?.[keyField];
+      const field = ref?.field ?? keyField;
+      const value = ref
+        ? isObject(key?.[field])
+          ? this.keyWhereClause(ref.model, key[field])
+          : undefined
+        : this.formatFieldValue(model, field, key?.[field]);
+      if (isNil(value)) {
+        throw new VError(
+          `Incomplete ${model} key, missing ${field}: ${JSON.stringify(key)}`
+        );
+      }
+      where[field] = ref ? value : {_eq: value};
+    }
+    return where;
   }
 
   private lowerResetLimit(refreshedAt: string): void {
