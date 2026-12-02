@@ -2,6 +2,7 @@ import {randomUUID} from 'crypto';
 import dateformat from 'date-format';
 import {EnumType, jsonToGraphQLQuery} from 'json-to-graphql-query';
 import {
+  chunk,
   difference,
   flatMap,
   get,
@@ -511,6 +512,150 @@ export class GraphQLClient {
         `${numMarkedForDeletion} marked for deletion`
       );
     }
+  }
+
+  /**
+   * Returns the primary key of a record, with foreign keys under their
+   * reference field and referenced records reduced to their own keys, or
+   * undefined if any key field is missing at any level. A partial key would
+   * match the children of other parents in resetChildren.
+   */
+  primaryKeyOf(
+    model: string,
+    record: Dictionary<any>
+  ): Dictionary<any> | undefined {
+    const schema = this.getSchema();
+    const keyFields = schema.primaryKeys[model];
+    if (!keyFields?.length || !isObject(record)) {
+      return undefined;
+    }
+    const key: Dictionary<any> = {};
+    for (const keyField of keyFields) {
+      const ref = schema.references[model]?.[keyField];
+      const field = ref?.field ?? keyField;
+      const value = ref
+        ? this.primaryKeyOf(ref.model, record[field])
+        : record[field];
+      if (isNil(value)) {
+        return undefined;
+      }
+      key[field] = value;
+    }
+    return key;
+  }
+
+  /**
+   * Deletes the records of a child model whose parent is one of the given
+   * parents and that were refreshed before the reset limit, i.e. not
+   * rewritten by this client. Callers must have written the full child list
+   * of each parent as root records with writeRecord: rows written only as
+   * nested references or by update operations keep their refreshedAt and
+   * would be deleted. Uses the same limit as resetData, so it is skipped until
+   * a root record has been written.
+   */
+  async resetChildren(
+    model: string,
+    parentField: string,
+    parentKeys: ReadonlyArray<Dictionary<any>>
+  ): Promise<number> {
+    if (!parentKeys.length) {
+      return 0;
+    }
+    const parent = this.getSchema().references[model]?.[parentField];
+    if (parent?.field !== parentField) {
+      throw new VError(`${parentField} is not a reference of ${model}`);
+    }
+    // fail before deleting anything if any parent key is incomplete
+    const parentClauses = parentKeys.map((key) => ({
+      [parentField]: this.keyWhereClause(parent.model, key),
+    }));
+    // buffered writes lower the reset limit, so flush before checking it
+    await this.flush();
+    if (!this.updateResetLimit || !this.resetLimitLowered) {
+      this.logger.warn(
+        `No reset limit from written records. Skipping reset of ${model} ` +
+        `children of ${parentKeys.length} ${parentField} parent(s)`
+      );
+      return 0;
+    }
+
+    const minRefreshedAt = new Date(this.resetLimitMillis).toISOString();
+    const deleteSessionId = randomUUID().toString();
+    let numDeleted = 0;
+    for (const parents of chunk(parentClauses, this.resetPageSize)) {
+      const deleteConditions: any = {
+        refreshedAt: {_lt: minRefreshedAt},
+        _or: parents,
+      };
+      const query = {
+        [model]: {
+          __args: {where: {_and: {...deleteConditions}}},
+          id: true,
+        },
+      };
+      const records = paginateQuery(
+        jsonToGraphQLQuery({query}),
+        (query, args) =>
+          this.backend.postQuery(query, args).then((res) => res?.data),
+        this.resetPageSize
+      );
+      let ids: string[] = [];
+      for await (const record of records) {
+        ids.push(record.id);
+        if (ids.length >= this.resetPageSize) {
+          numDeleted += await this.deleteByIdWithConditions(
+            model,
+            ids,
+            deleteConditions,
+            deleteSessionId
+          );
+          ids = [];
+        }
+      }
+      if (ids.length > 0) {
+        numDeleted += await this.deleteByIdWithConditions(
+          model,
+          ids,
+          deleteConditions,
+          deleteSessionId
+        );
+      }
+    }
+    this.logger.info(
+      `Deleted ${numDeleted} stale ${model} records of ${parentKeys.length} ` +
+      `${parentField} parent(s) refreshed before ${minRefreshedAt}`
+    );
+    return numDeleted;
+  }
+
+  // Unlike createWhereClause, which drops missing and falsy values, requires
+  // every key field so the predicate never matches another record
+  private keyWhereClause(
+    model: string,
+    key: Dictionary<any>
+  ): Dictionary<any> {
+    const schema = this.getSchema();
+    const keyFields = schema.primaryKeys[model];
+    if (!keyFields?.length) {
+      throw new VError(`No primary key for ${model}`);
+    }
+    const where: Dictionary<any> = {};
+    for (const keyField of keyFields) {
+      const ref = schema.references[model]?.[keyField];
+      const field = ref?.field ?? keyField;
+      const value = ref
+        ? isObject(key?.[field])
+          ? this.keyWhereClause(ref.model, key[field])
+          : undefined
+        : this.formatFieldValue(model, field, key?.[field]);
+      if (isNil(value)) {
+        throw new VError(
+          `Incomplete ${model} key, missing ${field}: ${JSON.stringify(key)}`
+        );
+      }
+      where[field] = ref ? value : {_eq: value};
+    }
+    return where;
   }
 
   private lowerResetLimit(refreshedAt: string): void {
