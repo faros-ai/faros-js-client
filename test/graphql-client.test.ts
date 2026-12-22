@@ -1232,8 +1232,9 @@ describe('graphql-client write batch upsert', () => {
     expect(queries).toHaveLength(3);
     for (const query of queries.slice(1)) {
       expect(query).toContain('refreshedAt: {_lt: "2024-01-10T00:17:08.106Z"}');
-      expect(query).toContain('{repository: {name: {_eq: "repo1"}');
-      expect(query).toContain('{repository: {name: {_eq: "repo2"}');
+      expect(query).toContain('repository: {_or: [{name: {_eq: "repo1"}');
+      expect(query).toContain('{name: {_eq: "repo2"}');
+      expect(query.match(/repository:/g)).toHaveLength(1);
       expect(query).not.toContain('origin');
     }
     expect(queries[1]).toContain('vcs_Branch(');
@@ -1332,7 +1333,7 @@ describe('graphql-client write batch upsert', () => {
     await client.resetChildren('vcs_Branch', 'repository', [
       {...repo1, name: ''},
     ]);
-    expect(queries[1]).toContain('{repository: {name: {_eq: ""}');
+    expect(queries[1]).toContain('repository: {_or: [{name: {_eq: ""}');
   });
 
   test('resetChildren skips when the reset limit is not updated', async () => {
