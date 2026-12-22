@@ -566,9 +566,9 @@ export class GraphQLClient {
       throw new VError(`${parentField} is not a reference of ${model}`);
     }
     // fail before deleting anything if any parent key is incomplete
-    const parentClauses = parentKeys.map((key) => ({
-      [parentField]: this.keyWhereClause(parent.model, key),
-    }));
+    const parentClauses = parentKeys.map((key) =>
+      this.keyWhereClause(parent.model, key)
+    );
     // buffered writes lower the reset limit, so flush before checking it
     await this.flush();
     if (!this.updateResetLimit || !this.resetLimitLowered) {
@@ -585,7 +585,9 @@ export class GraphQLClient {
     for (const parents of chunk(parentClauses, this.resetPageSize)) {
       const deleteConditions: any = {
         refreshedAt: {_lt: minRefreshedAt},
-        _or: parents,
+        // One relationship filter for all parents: with one per parent,
+        // Postgres scans the whole child table
+        [parentField]: {_or: parents},
       };
       const query = {
         [model]: {
